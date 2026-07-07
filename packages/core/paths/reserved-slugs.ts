@@ -45,6 +45,7 @@ export const RESERVED_SLUGS: ReadonlySet<string> = new Set([
   "home",
   "homepage",
   "dashboard",
+  "workbench",
   "help",
   "about",
   "pricing",

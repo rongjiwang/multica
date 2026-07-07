@@ -266,6 +266,20 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 
 	// Public API
 	r.Get("/api/config", h.GetConfig)
+	r.Get("/api/demo/agent-board", h.GetAgentBoardDemo)
+	r.Get("/api/demo/agent-board/local-runtime", h.GetAgentBoardDemoLocalRuntime)
+	r.Get("/api/demo/agent-board/repo-health", h.GetAgentBoardDemoRepoHealth)
+	r.Post("/api/demo/agent-board/tasks", h.CreateAgentBoardDemoTask)
+	r.Post("/api/demo/agent-board/dispatch-codex", h.DispatchAgentBoardDemoCodexTask)
+	r.Post("/api/demo/agent-board/local-done/clear", h.ClearAgentBoardDemoLocalDoneTasks)
+	r.Post("/api/demo/agent-board/local-smoke/clear", h.ClearAgentBoardDemoLocalSmokeTasks)
+	r.Get("/api/demo/agent-board/tasks/{id}/run", h.GetAgentBoardDemoTaskRun)
+	r.Get("/api/workbench/runs/{id}", h.GetWorkbenchAgentRun)
+	r.Post("/api/demo/agent-board/tasks/{id}/move", h.MoveAgentBoardDemoTask)
+	r.Post("/api/demo/agent-board/tasks/{id}/archive", h.ArchiveAgentBoardDemoTask)
+	r.Post("/api/demo/agent-board/tasks/{id}/start-codex", h.StartAgentBoardDemoTask)
+	r.Post("/api/demo/agent-board/approvals/{id}/approve", h.ApproveAgentBoardDemoApproval)
+	r.Post("/api/demo/agent-board/approvals/{id}/request-changes", h.RequestChangesAgentBoardDemoApproval)
 	r.With(contactSalesRL).Post("/api/contact-sales", h.CreateContactSales)
 
 	// Webhook ingress for autopilots. Outside the authenticated group on
