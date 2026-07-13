@@ -369,7 +369,7 @@ make sqlc
 gofmt -w server/pkg/db/generated/github_issue_intake.sql.go server/pkg/db/generated/models.go
 ```
 
-Expected: `sqlc version` prints `v1.31.1`, migration 113 applies, and sqlc exits 0. Generated files contain `GitHubWorkItem` and `GitHubWebhookDelivery` models plus all seven query methods.
+Expected: `sqlc version` prints `v1.31.1`, migration 113 applies, and sqlc exits 0. Generated files contain `GitHubWorkItem` and `GitHubWebhookDelivery` models plus all eight query methods.
 
 - [ ] **Step 6: Run the schema test**
 
