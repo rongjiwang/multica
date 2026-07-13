@@ -52,6 +52,7 @@ apps/web/test-results/
 .multica/
 .codegraph/
 .superpowers/
+.worktrees/
 
 # local settings
 .claude/
