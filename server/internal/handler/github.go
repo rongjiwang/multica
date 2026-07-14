@@ -532,6 +532,21 @@ func (h *Handler) HandleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	case "installation":
 		h.handleInstallationEvent(ctx, body)
+	case "issues":
+		deliveryID := strings.TrimSpace(r.Header.Get("X-GitHub-Delivery"))
+		if deliveryID == "" {
+			writeError(w, http.StatusBadRequest, "missing X-GitHub-Delivery")
+			return
+		}
+		if err := h.handleGitHubIssueEvent(ctx, deliveryID, body); err != nil {
+			if errors.Is(err, errInvalidGitHubIssuePayload) {
+				writeError(w, http.StatusBadRequest, "invalid issues payload")
+				return
+			}
+			slog.Error("github: issue intake failed", "delivery_id", deliveryID, "err", err)
+			writeError(w, http.StatusInternalServerError, "github issue intake failed")
+			return
+		}
 	case "pull_request":
 		h.handlePullRequestEvent(ctx, body)
 	case "check_suite":

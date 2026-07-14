@@ -46,6 +46,68 @@ type Agent struct {
 	ThinkingLevel      pgtype.Text        `json:"thinking_level"`
 }
 
+type AgentRun struct {
+	ID                pgtype.UUID        `json:"id"`
+	WorkspaceID       pgtype.UUID        `json:"workspace_id"`
+	IssueID           pgtype.UUID        `json:"issue_id"`
+	TaskID            pgtype.UUID        `json:"task_id"`
+	AgentID           pgtype.UUID        `json:"agent_id"`
+	RuntimeID         pgtype.UUID        `json:"runtime_id"`
+	Title             string             `json:"title"`
+	Status            string             `json:"status"`
+	Source            string             `json:"source"`
+	WorkPacket        []byte             `json:"work_packet"`
+	BudgetInputTokens int64              `json:"budget_input_tokens"`
+	BudgetTotalTokens int64              `json:"budget_total_tokens"`
+	BudgetSeconds     int64              `json:"budget_seconds"`
+	StartedAt         pgtype.Timestamptz `json:"started_at"`
+	CompletedAt       pgtype.Timestamptz `json:"completed_at"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+	GithubWorkItemID  pgtype.UUID        `json:"github_work_item_id"`
+	PrincipalUserID   pgtype.UUID        `json:"principal_user_id"`
+}
+
+type AgentRunArtifact struct {
+	ID        pgtype.UUID        `json:"id"`
+	RunID     pgtype.UUID        `json:"run_id"`
+	Type      string             `json:"type"`
+	Label     string             `json:"label"`
+	Value     string             `json:"value"`
+	Url       string             `json:"url"`
+	Metadata  []byte             `json:"metadata"`
+	CreatedAt pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
+}
+
+type AgentRunEvent struct {
+	ID         pgtype.UUID        `json:"id"`
+	RunID      pgtype.UUID        `json:"run_id"`
+	Seq        int32              `json:"seq"`
+	EventType  string             `json:"event_type"`
+	State      string             `json:"state"`
+	Status     string             `json:"status"`
+	Summary    string             `json:"summary"`
+	Detail     string             `json:"detail"`
+	Metadata   []byte             `json:"metadata"`
+	OccurredAt pgtype.Timestamptz `json:"occurred_at"`
+	CreatedAt  pgtype.Timestamptz `json:"created_at"`
+}
+
+type AgentRunPolicyDecision struct {
+	ID        pgtype.UUID        `json:"id"`
+	RunID     pgtype.UUID        `json:"run_id"`
+	PolicyID  string             `json:"policy_id"`
+	Label     string             `json:"label"`
+	Status    string             `json:"status"`
+	Detail    string             `json:"detail"`
+	Applied   bool               `json:"applied"`
+	Enforced  bool               `json:"enforced"`
+	Metadata  []byte             `json:"metadata"`
+	CreatedAt pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
+}
+
 type AgentRuntime struct {
 	ID             pgtype.UUID        `json:"id"`
 	WorkspaceID    pgtype.UUID        `json:"workspace_id"`
@@ -312,6 +374,45 @@ type GithubPullRequestCheckSuite struct {
 	Conclusion pgtype.Text        `json:"conclusion"`
 	Status     string             `json:"status"`
 	UpdatedAt  pgtype.Timestamptz `json:"updated_at"`
+}
+
+type GithubWebhookDelivery struct {
+	ID             pgtype.UUID        `json:"id"`
+	WorkspaceID    pgtype.UUID        `json:"workspace_id"`
+	InstallationID int64              `json:"installation_id"`
+	DeliveryID     string             `json:"delivery_id"`
+	EventType      string             `json:"event_type"`
+	Action         string             `json:"action"`
+	Status         string             `json:"status"`
+	Outcome        string             `json:"outcome"`
+	WorkItemID     pgtype.UUID        `json:"work_item_id"`
+	RunID          pgtype.UUID        `json:"run_id"`
+	SenderID       pgtype.Int8        `json:"sender_id"`
+	SenderLogin    string             `json:"sender_login"`
+	ReceivedAt     pgtype.Timestamptz `json:"received_at"`
+	ProcessedAt    pgtype.Timestamptz `json:"processed_at"`
+}
+
+type GithubWorkItem struct {
+	ID              pgtype.UUID        `json:"id"`
+	WorkspaceID     pgtype.UUID        `json:"workspace_id"`
+	InstallationID  int64              `json:"installation_id"`
+	RepositoryID    int64              `json:"repository_id"`
+	RepoOwner       string             `json:"repo_owner"`
+	RepoName        string             `json:"repo_name"`
+	IssueNodeID     string             `json:"issue_node_id"`
+	IssueNumber     int32              `json:"issue_number"`
+	Title           string             `json:"title"`
+	Body            string             `json:"body"`
+	State           string             `json:"state"`
+	HtmlUrl         string             `json:"html_url"`
+	AuthorLogin     string             `json:"author_login"`
+	Labels          []byte             `json:"labels"`
+	Assignees       []byte             `json:"assignees"`
+	SourceUpdatedAt pgtype.Timestamptz `json:"source_updated_at"`
+	LastDeliveryID  string             `json:"last_delivery_id"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
 }
 
 type InboxItem struct {
