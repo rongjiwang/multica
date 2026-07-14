@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -364,6 +365,40 @@ func TestHandleGitHubIssueEventReusesActiveRunAcrossDeliveries(t *testing.T) {
 
 func TestHandleGitHubIssueEventConcurrentReadyDeliveriesReuseOneRun(t *testing.T) {
 	fixture := newGitHubIssueAdmissionFixture(t)
+	createGitHubIssueIntakePayloadWorkItem(t, fixture)
+
+	ctx := context.Background()
+	lockTx, err := testPool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin work item lock transaction: %v", err)
+	}
+	lockReleased := false
+	releaseLock := func() error {
+		if lockReleased {
+			return nil
+		}
+		if err := lockTx.Rollback(ctx); err != nil {
+			return err
+		}
+		lockReleased = true
+		return nil
+	}
+
+	var lockedWorkItemID string
+	if err := lockTx.QueryRow(ctx, `
+		SELECT id::text
+		FROM github_work_item
+		WHERE installation_id = $1 AND repository_id = 202 AND issue_number = 42
+		FOR UPDATE
+	`, fixture.installationID).Scan(&lockedWorkItemID); err != nil {
+		_ = releaseLock()
+		t.Fatalf("lock target work item: %v", err)
+	}
+	if lockedWorkItemID == "" {
+		_ = releaseLock()
+		t.Fatal("locked work item ID is empty")
+	}
+
 	deliveries := []struct {
 		id   string
 		body []byte
@@ -373,20 +408,44 @@ func TestHandleGitHubIssueEventConcurrentReadyDeliveriesReuseOneRun(t *testing.T
 	}
 
 	start := make(chan struct{})
+	workerReady := make(chan struct{}, len(deliveries))
 	errs := make(chan error, len(deliveries))
+	handlerCtx, cancelHandlers := context.WithCancel(ctx)
 	var wg sync.WaitGroup
+	defer func() {
+		cancelHandlers()
+		_ = releaseLock()
+		wg.Wait()
+	}()
 	for _, delivery := range deliveries {
 		delivery := delivery
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			workerReady <- struct{}{}
 			<-start
-			errs <- testHandler.handleGitHubIssueEvent(context.Background(), delivery.id, delivery.body)
+			errs <- testHandler.handleGitHubIssueEvent(handlerCtx, delivery.id, delivery.body)
 		}()
 	}
+	for range deliveries {
+		<-workerReady
+	}
 	close(start)
+
+	waiters, waitErr := waitForGitHubWorkItemUpsertWaiters(ctx, 5*time.Second)
+	releaseErr := releaseLock()
+	if releaseErr != nil {
+		cancelHandlers()
+	}
 	wg.Wait()
 	close(errs)
+	if waitErr != nil {
+		t.Fatal(waitErr)
+	}
+	if releaseErr != nil {
+		t.Fatalf("release work item lock: %v", releaseErr)
+	}
+	t.Logf("observed %d concurrent UpsertGitHubWorkItem lock waiters", waiters)
 	for err := range errs {
 		if err != nil {
 			t.Fatalf("concurrent delivery: %v", err)
@@ -394,7 +453,7 @@ func TestHandleGitHubIssueEventConcurrentReadyDeliveriesReuseOneRun(t *testing.T
 	}
 
 	var deliveryCount, queuedCount, activeRunCount, nonNullRunCount, distinctRunCount int
-	err := testPool.QueryRow(context.Background(), `
+	err = testPool.QueryRow(context.Background(), `
 		SELECT COUNT(*),
 		       COUNT(*) FILTER (WHERE outcome = 'queued'),
 		       COUNT(*) FILTER (WHERE outcome = 'active_run'),
@@ -424,9 +483,15 @@ func TestHandleGitHubIssueEventConcurrentReadyDeliveriesReuseOneRun(t *testing.T
 		)
 	}
 
-	_, _, runCount, eventCount := githubIssueIntakeCounts(t, fixture.installationID)
-	if runCount != 1 || eventCount != 1 {
-		t.Fatalf("run_count = %d event_count = %d", runCount, eventCount)
+	countedDeliveries, workItemCount, runCount, eventCount := githubIssueIntakeCounts(t, fixture.installationID)
+	if countedDeliveries != 2 || workItemCount != 1 || runCount != 1 || eventCount != 1 {
+		t.Fatalf(
+			"delivery_count=%d work_item_count=%d run_count=%d event_count=%d",
+			countedDeliveries,
+			workItemCount,
+			runCount,
+			eventCount,
+		)
 	}
 }
 
@@ -473,11 +538,37 @@ func TestHandleGitHubIssueEventRollsBackAfterDeliveryClaim(t *testing.T) {
 	if err == nil {
 		t.Fatal("handleGitHubIssueEvent() error = nil, want PostgreSQL write error")
 	}
+	if !strings.Contains(err.Error(), "upsert github work item") {
+		t.Fatalf("error = %v, want upsert github work item wrapper", err)
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		t.Fatalf("error = %T %v, want PostgreSQL error", err, err)
+	}
+	t.Logf("observed NUL-text SQLSTATE %s", pgErr.Code)
+	if pgErr.Code != "22021" {
+		t.Fatalf("NUL-text SQLSTATE = %s, want 22021", pgErr.Code)
+	}
 
 	deliveryCount, workItemCount, runCount, eventCount := githubIssueIntakeCounts(t, fixture.installationID)
 	if deliveryCount != 0 || workItemCount != 0 || runCount != 0 || eventCount != 0 {
 		t.Fatalf(
 			"delivery_count=%d work_item_count=%d run_count=%d event_count=%d",
+			deliveryCount,
+			workItemCount,
+			runCount,
+			eventCount,
+		)
+	}
+
+	validBody := fixture.payload(t, "labeled", githubReadyLabel, "Recovered delivery")
+	if err := testHandler.handleGitHubIssueEvent(context.Background(), "delivery-rollback", validBody); err != nil {
+		t.Fatalf("retry rolled-back delivery: %v", err)
+	}
+	deliveryCount, workItemCount, runCount, eventCount = githubIssueIntakeCounts(t, fixture.installationID)
+	if deliveryCount != 1 || workItemCount != 1 || runCount != 1 || eventCount != 1 {
+		t.Fatalf(
+			"retry delivery_count=%d work_item_count=%d run_count=%d event_count=%d",
 			deliveryCount,
 			workItemCount,
 			runCount,
@@ -647,6 +738,50 @@ func githubIssueIntakeCounts(t *testing.T, installationID int64) (int, int, int,
 		t.Fatalf("count github issue intake state: %v", err)
 	}
 	return deliveryCount, workItemCount, runCount, eventCount
+}
+
+func createGitHubIssueIntakePayloadWorkItem(t *testing.T, fixture githubIssueIntakeFixture) {
+	t.Helper()
+	if _, err := testPool.Exec(context.Background(), `
+		INSERT INTO github_work_item (
+			workspace_id, installation_id, repository_id, repo_owner, repo_name,
+			issue_node_id, issue_number, title, body, state, html_url,
+			author_login, labels, assignees, source_updated_at, last_delivery_id
+		) VALUES (
+			$1, $2, 202, 'acme', 'widget', 'I_issue_intake_42', 42,
+			'Projected issue', 'Acceptance criteria are in this issue.', 'open',
+			'https://github.com/acme/widget/issues/42', 'operator',
+			'[]'::jsonb, '[]'::jsonb, '2026-07-13T05:30:00Z', $3
+		)
+	`, testWorkspaceID, fixture.installationID, fixture.label("projected-delivery")); err != nil {
+		t.Fatalf("create projected work item: %v", err)
+	}
+}
+
+func waitForGitHubWorkItemUpsertWaiters(ctx context.Context, timeout time.Duration) (int, error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		var waiters int
+		err := testPool.QueryRow(ctx, `
+			SELECT COUNT(*)
+			FROM pg_stat_activity
+			WHERE datname = current_database()
+			  AND usename = current_user
+			  AND wait_event_type = 'Lock'
+			  AND query LIKE '%-- name: UpsertGitHubWorkItem :one%'
+			  AND query LIKE '%INSERT INTO github_work_item%'
+		`).Scan(&waiters)
+		if err != nil {
+			return 0, fmt.Errorf("count github work item upsert waiters: %w", err)
+		}
+		if waiters >= 2 {
+			return waiters, nil
+		}
+		if time.Now().After(deadline) {
+			return waiters, fmt.Errorf("timed out waiting for two github work item upsert waiters; observed %d", waiters)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 func createGitHubIssueIntakeWorkspace(t *testing.T, ctx context.Context, label string) string {
