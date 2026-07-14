@@ -108,7 +108,9 @@ func requestedGitHubAgent(labels []ghIssueLabel) (string, error) {
 }
 
 func validateGitHubIssuePayload(p ghIssuePayload) error {
-	if p.Installation.ID == 0 || p.Repository.ID == 0 || p.Issue.ID == 0 ||
+	if strings.TrimSpace(p.Action) == "" ||
+		(p.Action == "labeled" && strings.TrimSpace(p.Label.Name) == "") ||
+		p.Installation.ID == 0 || p.Repository.ID == 0 || p.Issue.ID == 0 ||
 		p.Issue.Number <= 0 || p.Issue.NodeID == "" ||
 		p.Repository.Owner.Login == "" || p.Repository.Name == "" ||
 		p.Issue.Title == "" || p.Issue.HTMLURL == "" ||

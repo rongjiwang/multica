@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -178,6 +179,8 @@ func TestHandleGitHubIssueEventQueuesOneRun(t *testing.T) {
 
 	var source, status, principalUserID string
 	var repository, deliveryID, senderLogin, requestedAgent, snapshotTitle string
+	var packetPrincipalUserID, packetSenderID, packetSenderLogin, packetSenderType, packetRequestedAgent string
+	var eventPrincipalUserID, eventSenderID, eventSenderLogin, eventRequestedAgent, eventDeliveryID string
 	var runCount, eventCount int
 	err := testPool.QueryRow(context.Background(), `
 		SELECT r.source, r.status, r.principal_user_id::text,
@@ -187,7 +190,17 @@ func TestHandleGitHubIssueEventQueuesOneRun(t *testing.T) {
 		       r.work_packet->'delegation'->>'requested_agent',
 		       r.work_packet->'issue_snapshot'->>'title',
 		       COUNT(*) OVER (),
-		       (SELECT COUNT(*) FROM agent_run_event e WHERE e.run_id = r.id)
+		       (SELECT COUNT(*) FROM agent_run_event e WHERE e.run_id = r.id),
+		       r.work_packet->'authorization'->>'principal_user_id',
+		       r.work_packet->'authorization'->>'sender_id',
+		       r.work_packet->'authorization'->>'sender_login',
+		       r.work_packet->'authorization'->>'sender_type',
+		       r.work_packet->'delegation'->>'requested_agent',
+		       (SELECT e.metadata->>'principal_user_id' FROM agent_run_event e WHERE e.run_id = r.id),
+		       (SELECT e.metadata->>'github_sender_id' FROM agent_run_event e WHERE e.run_id = r.id),
+		       (SELECT e.metadata->>'github_sender_login' FROM agent_run_event e WHERE e.run_id = r.id),
+		       (SELECT e.metadata->>'requested_agent' FROM agent_run_event e WHERE e.run_id = r.id),
+		       (SELECT e.metadata->>'delivery_id' FROM agent_run_event e WHERE e.run_id = r.id)
 		FROM agent_run r
 		JOIN github_work_item wi ON wi.id = r.github_work_item_id
 		WHERE wi.installation_id = $1 AND wi.issue_number = 42
@@ -202,6 +215,16 @@ func TestHandleGitHubIssueEventQueuesOneRun(t *testing.T) {
 		&snapshotTitle,
 		&runCount,
 		&eventCount,
+		&packetPrincipalUserID,
+		&packetSenderID,
+		&packetSenderLogin,
+		&packetSenderType,
+		&packetRequestedAgent,
+		&eventPrincipalUserID,
+		&eventSenderID,
+		&eventSenderLogin,
+		&eventRequestedAgent,
+		&eventDeliveryID,
 	)
 	if err != nil {
 		t.Fatalf("load queued run: %v", err)
@@ -229,6 +252,34 @@ func TestHandleGitHubIssueEventQueuesOneRun(t *testing.T) {
 	if runCount != 1 || eventCount != 1 {
 		t.Fatalf("run_count = %d event_count = %d", runCount, eventCount)
 	}
+	if packetPrincipalUserID != testUserID ||
+		packetSenderID != "7001" ||
+		packetSenderLogin != "operator" ||
+		packetSenderType != "User" ||
+		packetRequestedAgent != "builder" {
+		t.Fatalf(
+			"work packet authorization principal=%q sender=%q/%q/%q requested_agent=%q",
+			packetPrincipalUserID,
+			packetSenderID,
+			packetSenderLogin,
+			packetSenderType,
+			packetRequestedAgent,
+		)
+	}
+	if eventPrincipalUserID != testUserID ||
+		eventSenderID != "7001" ||
+		eventSenderLogin != "operator" ||
+		eventRequestedAgent != "builder" ||
+		eventDeliveryID != "delivery-ready-1" {
+		t.Fatalf(
+			"queue event principal=%q sender=%q/%q requested_agent=%q delivery=%q",
+			eventPrincipalUserID,
+			eventSenderID,
+			eventSenderLogin,
+			eventRequestedAgent,
+			eventDeliveryID,
+		)
+	}
 }
 
 func TestHandleGitHubIssueEventReusesActiveRunAcrossDeliveries(t *testing.T) {
@@ -241,7 +292,13 @@ func TestHandleGitHubIssueEventReusesActiveRunAcrossDeliveries(t *testing.T) {
 		t.Fatalf("first delivery: %v", err)
 	}
 
-	second := fixture.payload(t, "edited", "", "Updated title")
+	second := fixture.payloadAt(
+		t,
+		"labeled",
+		githubReadyLabel,
+		"Updated title",
+		"2026-07-13T05:30:01Z",
+	)
 	if err := testHandler.handleGitHubIssueEvent(
 		context.Background(), "delivery-active-2", second,
 	); err != nil {
@@ -249,18 +306,183 @@ func TestHandleGitHubIssueEventReusesActiveRunAcrossDeliveries(t *testing.T) {
 	}
 
 	var title string
-	var runCount int
 	err := testPool.QueryRow(context.Background(), `
-		SELECT wi.title,
-		       (SELECT COUNT(*) FROM agent_run r WHERE r.github_work_item_id = wi.id)
+		SELECT wi.title
 		FROM github_work_item wi
 		WHERE wi.installation_id = $1 AND wi.issue_number = 42
-	`, fixture.installationID).Scan(&title, &runCount)
+	`, fixture.installationID).Scan(&title)
 	if err != nil {
 		t.Fatalf("load projection: %v", err)
 	}
-	if title != "Updated title" || runCount != 1 {
-		t.Fatalf("title = %q run_count = %d", title, runCount)
+	if title != "Updated title" {
+		t.Fatalf("title = %q", title)
+	}
+
+	deliveries := make(map[string]struct {
+		outcome string
+		runID   string
+	})
+	rows, err := testPool.Query(context.Background(), `
+		SELECT delivery_id, outcome, COALESCE(run_id::text, '')
+		FROM github_webhook_delivery
+		WHERE installation_id = $1
+		ORDER BY delivery_id
+	`, fixture.installationID)
+	if err != nil {
+		t.Fatalf("load deliveries: %v", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var deliveryID, outcome, runID string
+		if err := rows.Scan(&deliveryID, &outcome, &runID); err != nil {
+			t.Fatalf("scan delivery: %v", err)
+		}
+		deliveries[deliveryID] = struct {
+			outcome string
+			runID   string
+		}{outcome: outcome, runID: runID}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate deliveries: %v", err)
+	}
+	firstDelivery, firstOK := deliveries["delivery-active-1"]
+	secondDelivery, secondOK := deliveries["delivery-active-2"]
+	if !firstOK || !secondOK ||
+		firstDelivery.outcome != "queued" ||
+		secondDelivery.outcome != "active_run" ||
+		firstDelivery.runID == "" ||
+		secondDelivery.runID == "" ||
+		firstDelivery.runID != secondDelivery.runID {
+		t.Fatalf("deliveries = %#v", deliveries)
+	}
+
+	_, _, runCount, eventCount := githubIssueIntakeCounts(t, fixture.installationID)
+	if runCount != 1 || eventCount != 1 {
+		t.Fatalf("run_count = %d event_count = %d", runCount, eventCount)
+	}
+}
+
+func TestHandleGitHubIssueEventConcurrentReadyDeliveriesReuseOneRun(t *testing.T) {
+	fixture := newGitHubIssueAdmissionFixture(t)
+	deliveries := []struct {
+		id   string
+		body []byte
+	}{
+		{id: "delivery-concurrent-1", body: fixture.payload(t, "labeled", githubReadyLabel, "Ready concurrently")},
+		{id: "delivery-concurrent-2", body: fixture.payload(t, "labeled", githubReadyLabel, "Ready concurrently")},
+	}
+
+	start := make(chan struct{})
+	errs := make(chan error, len(deliveries))
+	var wg sync.WaitGroup
+	for _, delivery := range deliveries {
+		delivery := delivery
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			errs <- testHandler.handleGitHubIssueEvent(context.Background(), delivery.id, delivery.body)
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent delivery: %v", err)
+		}
+	}
+
+	var deliveryCount, queuedCount, activeRunCount, nonNullRunCount, distinctRunCount int
+	err := testPool.QueryRow(context.Background(), `
+		SELECT COUNT(*),
+		       COUNT(*) FILTER (WHERE outcome = 'queued'),
+		       COUNT(*) FILTER (WHERE outcome = 'active_run'),
+		       COUNT(run_id),
+		       COUNT(DISTINCT run_id)
+		FROM github_webhook_delivery
+		WHERE installation_id = $1
+	`, fixture.installationID).Scan(
+		&deliveryCount,
+		&queuedCount,
+		&activeRunCount,
+		&nonNullRunCount,
+		&distinctRunCount,
+	)
+	if err != nil {
+		t.Fatalf("load concurrent deliveries: %v", err)
+	}
+	if deliveryCount != 2 || queuedCount != 1 || activeRunCount != 1 ||
+		nonNullRunCount != 2 || distinctRunCount != 1 {
+		t.Fatalf(
+			"delivery_count=%d queued=%d active_run=%d non_null_runs=%d distinct_runs=%d",
+			deliveryCount,
+			queuedCount,
+			activeRunCount,
+			nonNullRunCount,
+			distinctRunCount,
+		)
+	}
+
+	_, _, runCount, eventCount := githubIssueIntakeCounts(t, fixture.installationID)
+	if runCount != 1 || eventCount != 1 {
+		t.Fatalf("run_count = %d event_count = %d", runCount, eventCount)
+	}
+}
+
+func TestHandleGitHubIssueEventRejectsInvalidActionShape(t *testing.T) {
+	tests := []struct {
+		name         string
+		action       string
+		appliedLabel string
+	}{
+		{name: "blank action", action: " ", appliedLabel: githubReadyLabel},
+		{name: "labeled without applied label", action: "labeled", appliedLabel: ""},
+		{name: "labeled with whitespace applied label", action: "labeled", appliedLabel: " \t"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fixture := newGitHubIssueAdmissionFixture(t)
+			body := fixture.payload(t, tt.action, tt.appliedLabel, "Invalid action shape")
+
+			err := testHandler.handleGitHubIssueEvent(context.Background(), fixture.label("invalid-action"), body)
+			if !errors.Is(err, errInvalidGitHubIssuePayload) {
+				t.Fatalf("error = %v, want errInvalidGitHubIssuePayload", err)
+			}
+
+			deliveryCount, workItemCount, runCount, eventCount := githubIssueIntakeCounts(t, fixture.installationID)
+			if deliveryCount != 0 || workItemCount != 0 || runCount != 0 || eventCount != 0 {
+				t.Fatalf(
+					"delivery_count=%d work_item_count=%d run_count=%d event_count=%d",
+					deliveryCount,
+					workItemCount,
+					runCount,
+					eventCount,
+				)
+			}
+		})
+	}
+}
+
+func TestHandleGitHubIssueEventRollsBackAfterDeliveryClaim(t *testing.T) {
+	fixture := newGitHubIssueAdmissionFixture(t)
+	body := fixture.payload(t, "labeled", githubReadyLabel, "Invalid\x00title")
+
+	err := testHandler.handleGitHubIssueEvent(context.Background(), "delivery-rollback", body)
+	if err == nil {
+		t.Fatal("handleGitHubIssueEvent() error = nil, want PostgreSQL write error")
+	}
+
+	deliveryCount, workItemCount, runCount, eventCount := githubIssueIntakeCounts(t, fixture.installationID)
+	if deliveryCount != 0 || workItemCount != 0 || runCount != 0 || eventCount != 0 {
+		t.Fatalf(
+			"delivery_count=%d work_item_count=%d run_count=%d event_count=%d",
+			deliveryCount,
+			workItemCount,
+			runCount,
+			eventCount,
+		)
 	}
 }
 
@@ -402,6 +624,29 @@ func (f githubIssueIntakeFixture) payloadAt(
 		t.Fatalf("marshal github issue payload: %v", err)
 	}
 	return body
+}
+
+func githubIssueIntakeCounts(t *testing.T, installationID int64) (int, int, int, int) {
+	t.Helper()
+	var deliveryCount, workItemCount, runCount, eventCount int
+	err := testPool.QueryRow(context.Background(), `
+		SELECT
+			(SELECT COUNT(*) FROM github_webhook_delivery WHERE installation_id = $1),
+			(SELECT COUNT(*) FROM github_work_item WHERE installation_id = $1),
+			(SELECT COUNT(*)
+			 FROM agent_run r
+			 JOIN github_work_item wi ON wi.id = r.github_work_item_id
+			 WHERE wi.installation_id = $1),
+			(SELECT COUNT(*)
+			 FROM agent_run_event e
+			 JOIN agent_run r ON r.id = e.run_id
+			 JOIN github_work_item wi ON wi.id = r.github_work_item_id
+			 WHERE wi.installation_id = $1)
+	`, installationID).Scan(&deliveryCount, &workItemCount, &runCount, &eventCount)
+	if err != nil {
+		t.Fatalf("count github issue intake state: %v", err)
+	}
+	return deliveryCount, workItemCount, runCount, eventCount
 }
 
 func createGitHubIssueIntakeWorkspace(t *testing.T, ctx context.Context, label string) string {
