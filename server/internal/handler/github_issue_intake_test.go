@@ -1,10 +1,16 @@
 package handler
 
 import (
+	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -606,6 +612,375 @@ func TestHandleGitHubIssueEventRequiresPrincipal(t *testing.T) {
 	if count != 0 {
 		t.Fatalf("work item count = %d, want 0", count)
 	}
+}
+
+func TestGitHubIssueReadyWebhookQueuesExactlyOnce(t *testing.T) {
+	t.Setenv("GITHUB_WEBHOOK_SECRET", "issue-intake-secret")
+	fixture := newGitHubIssueAdmissionFixture(t)
+	body := fixture.payload(t, "labeled", githubReadyLabel, "HTTP ready")
+	deliveryID := fixture.label("delivery-http")
+
+	for i := 0; i < 2; i++ {
+		rec := postGitHubIssueWebhook(
+			t,
+			body,
+			deliveryID,
+			signGitHubPayload("issue-intake-secret", body),
+		)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("attempt %d: status = %d body = %s", i+1, rec.Code, rec.Body.String())
+		}
+	}
+
+	var deliveries, runs int
+	err := testPool.QueryRow(context.Background(), `
+		SELECT
+			(SELECT COUNT(*) FROM github_webhook_delivery
+			 WHERE installation_id = $1 AND delivery_id = $2),
+			(SELECT COUNT(*) FROM agent_run r
+			 JOIN github_work_item wi ON wi.id = r.github_work_item_id
+			 WHERE wi.installation_id = $1 AND wi.issue_number = 42)
+	`, fixture.installationID, deliveryID).Scan(&deliveries, &runs)
+	if err != nil {
+		t.Fatalf("count intake rows: %v", err)
+	}
+	if deliveries != 1 || runs != 1 {
+		t.Fatalf("deliveries = %d runs = %d", deliveries, runs)
+	}
+}
+
+func TestGitHubIssueWebhookRequiresDeliveryID(t *testing.T) {
+	t.Setenv("GITHUB_WEBHOOK_SECRET", "issue-intake-secret")
+	fixture := newGitHubIssueAdmissionFixture(t)
+	body := fixture.payload(t, "labeled", githubReadyLabel, "Missing delivery")
+
+	for _, deliveryID := range []string{"", " \t"} {
+		t.Run(fmt.Sprintf("%q", deliveryID), func(t *testing.T) {
+			rec := postGitHubIssueWebhook(
+				t,
+				body,
+				deliveryID,
+				signGitHubPayload("issue-intake-secret", body),
+			)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d body = %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	deliveries, workItems, runs, events := githubIssueIntakeCounts(t, fixture.installationID)
+	if deliveries != 0 || workItems != 0 || runs != 0 || events != 0 {
+		t.Fatalf(
+			"delivery_count=%d work_item_count=%d run_count=%d event_count=%d",
+			deliveries,
+			workItems,
+			runs,
+			events,
+		)
+	}
+}
+
+func TestGitHubIssueWebhookRejectsMalformedPayload(t *testing.T) {
+	t.Setenv("GITHUB_WEBHOOK_SECRET", "issue-intake-secret")
+	fixture := newGitHubIssueAdmissionFixture(t)
+	body := []byte(`{}`)
+	deliveryID := fixture.label("delivery-malformed")
+	rec := postGitHubIssueWebhook(
+		t,
+		body,
+		deliveryID,
+		signGitHubPayload("issue-intake-secret", body),
+	)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d body = %s", rec.Code, rec.Body.String())
+	}
+
+	deliveries, workItems, runs, events := githubIssueIntakeCounts(t, fixture.installationID)
+	if deliveries != 0 || workItems != 0 || runs != 0 || events != 0 {
+		t.Fatalf(
+			"delivery_count=%d work_item_count=%d run_count=%d event_count=%d",
+			deliveries,
+			workItems,
+			runs,
+			events,
+		)
+	}
+}
+
+func TestGitHubIssueWebhookRejectsInvalidSignature(t *testing.T) {
+	t.Setenv("GITHUB_WEBHOOK_SECRET", "issue-intake-secret")
+	fixture := newGitHubIssueAdmissionFixture(t)
+	body := fixture.payload(t, "labeled", githubReadyLabel, "Bad signature")
+
+	rec := postGitHubIssueWebhook(t, body, fixture.label("delivery-invalid-signature"), "sha256=00")
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d body = %s", rec.Code, rec.Body.String())
+	}
+
+	deliveries, workItems, runs, events := githubIssueIntakeCounts(t, fixture.installationID)
+	if deliveries != 0 || workItems != 0 || runs != 0 || events != 0 {
+		t.Fatalf(
+			"delivery_count=%d work_item_count=%d run_count=%d event_count=%d",
+			deliveries,
+			workItems,
+			runs,
+			events,
+		)
+	}
+}
+
+func TestGitHubIssueWebhookIgnoresUnknownInstallation(t *testing.T) {
+	t.Setenv("GITHUB_WEBHOOK_SECRET", "issue-intake-secret")
+	fixture := newGitHubIssueIntakeFixture(t)
+	body := fixture.payload(t, "labeled", githubReadyLabel, "Unknown install")
+
+	rec := postGitHubIssueWebhook(
+		t,
+		body,
+		fixture.label("delivery-unknown-installation"),
+		signGitHubPayload("issue-intake-secret", body),
+	)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status = %d body = %s", rec.Code, rec.Body.String())
+	}
+
+	deliveries, workItems, runs, events := githubIssueIntakeCounts(t, fixture.installationID)
+	if deliveries != 0 || workItems != 0 || runs != 0 || events != 0 {
+		t.Fatalf(
+			"delivery_count=%d work_item_count=%d run_count=%d event_count=%d",
+			deliveries,
+			workItems,
+			runs,
+			events,
+		)
+	}
+}
+
+func TestGitHubIssueWebhookProjectsNonReadyEvents(t *testing.T) {
+	tests := []struct {
+		name         string
+		action       string
+		appliedLabel string
+	}{
+		{name: "edited", action: "edited"},
+		{name: "unrelated label", action: "labeled", appliedLabel: "bug"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("GITHUB_WEBHOOK_SECRET", "issue-intake-secret")
+			fixture := newGitHubIssueAdmissionFixture(t)
+			body := fixture.payload(t, tt.action, tt.appliedLabel, "Projection only")
+
+			rec := postGitHubIssueWebhook(
+				t,
+				body,
+				fixture.label("delivery-projection"),
+				signGitHubPayload("issue-intake-secret", body),
+			)
+			if rec.Code != http.StatusAccepted {
+				t.Fatalf("status = %d body = %s", rec.Code, rec.Body.String())
+			}
+
+			deliveries, workItems, runs, events := githubIssueIntakeCounts(t, fixture.installationID)
+			if deliveries != 1 || workItems != 1 || runs != 0 || events != 0 {
+				t.Fatalf(
+					"delivery_count=%d work_item_count=%d run_count=%d event_count=%d",
+					deliveries,
+					workItems,
+					runs,
+					events,
+				)
+			}
+		})
+	}
+}
+
+func TestGitHubIssueWebhookFailsClosedOnAmbiguousAgent(t *testing.T) {
+	t.Setenv("GITHUB_WEBHOOK_SECRET", "issue-intake-secret")
+	fixture := newGitHubIssueAdmissionFixture(t)
+	body := fixture.payload(
+		t,
+		"labeled",
+		githubReadyLabel,
+		"Ambiguous agent",
+		githubAgentLabelPrefix+"builder",
+		githubAgentLabelPrefix+"reviewer",
+	)
+	deliveryID := fixture.label("delivery-ambiguous-agent")
+
+	rec := postGitHubIssueWebhook(
+		t,
+		body,
+		deliveryID,
+		signGitHubPayload("issue-intake-secret", body),
+	)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status = %d body = %s", rec.Code, rec.Body.String())
+	}
+
+	var outcome string
+	var runs int
+	err := testPool.QueryRow(context.Background(), `
+		SELECT d.outcome,
+		       (SELECT COUNT(*) FROM agent_run r
+		        JOIN github_work_item wi ON wi.id = r.github_work_item_id
+		        WHERE wi.installation_id = $1)
+		FROM github_webhook_delivery d
+		WHERE d.installation_id = $1 AND d.delivery_id = $2
+	`, fixture.installationID, deliveryID).Scan(&outcome, &runs)
+	if err != nil {
+		t.Fatalf("load ambiguous outcome: %v", err)
+	}
+	if outcome != "ambiguous_agent" || runs != 0 {
+		t.Fatalf("outcome = %q runs = %d", outcome, runs)
+	}
+}
+
+func TestGitHubIssueWebhookReusesRunForDistinctReadyDelivery(t *testing.T) {
+	t.Setenv("GITHUB_WEBHOOK_SECRET", "issue-intake-secret")
+	fixture := newGitHubIssueAdmissionFixture(t)
+
+	for i := 1; i <= 2; i++ {
+		body := fixture.payload(t, "labeled", githubReadyLabel, fmt.Sprintf("Ready delivery %d", i))
+		rec := postGitHubIssueWebhook(
+			t,
+			body,
+			fixture.label(fmt.Sprintf("delivery-ready-%d", i)),
+			signGitHubPayload("issue-intake-secret", body),
+		)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("delivery %d: status = %d body = %s", i, rec.Code, rec.Body.String())
+		}
+	}
+
+	var outcome string
+	var runs int
+	err := testPool.QueryRow(context.Background(), `
+		SELECT d.outcome,
+		       (SELECT COUNT(*) FROM agent_run r
+		        JOIN github_work_item wi ON wi.id = r.github_work_item_id
+		        WHERE wi.installation_id = $1)
+		FROM github_webhook_delivery d
+		WHERE d.installation_id = $1 AND d.delivery_id = $2
+	`, fixture.installationID, fixture.label("delivery-ready-2")).Scan(&outcome, &runs)
+	if err != nil {
+		t.Fatalf("load second delivery: %v", err)
+	}
+	if outcome != "active_run" || runs != 1 {
+		t.Fatalf("outcome = %q runs = %d", outcome, runs)
+	}
+}
+
+func TestGitHubIssueWebhookDoesNotApplyStaleProjection(t *testing.T) {
+	t.Setenv("GITHUB_WEBHOOK_SECRET", "issue-intake-secret")
+	fixture := newGitHubIssueAdmissionFixture(t)
+
+	newer := fixture.payloadAt(t, "edited", "", "Newer title", "2026-07-13T06:00:00Z")
+	newerRec := postGitHubIssueWebhook(
+		t,
+		newer,
+		fixture.label("delivery-newer"),
+		signGitHubPayload("issue-intake-secret", newer),
+	)
+	if newerRec.Code != http.StatusAccepted {
+		t.Fatalf("newer status = %d body = %s", newerRec.Code, newerRec.Body.String())
+	}
+
+	older := fixture.payloadAt(t, "labeled", githubReadyLabel, "Older title", "2026-07-13T05:00:00Z")
+	olderDeliveryID := fixture.label("delivery-older")
+	olderRec := postGitHubIssueWebhook(
+		t,
+		older,
+		olderDeliveryID,
+		signGitHubPayload("issue-intake-secret", older),
+	)
+	if olderRec.Code != http.StatusAccepted {
+		t.Fatalf("older status = %d body = %s", olderRec.Code, olderRec.Body.String())
+	}
+
+	var title, outcome string
+	var runs int
+	err := testPool.QueryRow(context.Background(), `
+		SELECT wi.title, d.outcome,
+		       (SELECT COUNT(*) FROM agent_run r WHERE r.github_work_item_id = wi.id)
+		FROM github_work_item wi
+		JOIN github_webhook_delivery d ON d.work_item_id = wi.id
+		WHERE wi.installation_id = $1 AND d.delivery_id = $2
+	`, fixture.installationID, olderDeliveryID).Scan(&title, &outcome, &runs)
+	if err != nil {
+		t.Fatalf("load stale outcome: %v", err)
+	}
+	if title != "Newer title" || outcome != "stale" || runs != 0 {
+		t.Fatalf("title = %q outcome = %q runs = %d", title, outcome, runs)
+	}
+}
+
+func TestGitHubIssueWebhookReturnsInternalErrorWithoutLeak(t *testing.T) {
+	t.Setenv("GITHUB_WEBHOOK_SECRET", "issue-intake-secret")
+	fixture := newGitHubIssueAdmissionFixture(t)
+	body := fixture.payload(t, "labeled", githubReadyLabel, "Invalid\x00title")
+
+	rec := postGitHubIssueWebhook(
+		t,
+		body,
+		fixture.label("delivery-internal-error"),
+		signGitHubPayload("issue-intake-secret", body),
+	)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "upsert github work item") || strings.Contains(rec.Body.String(), "22021") {
+		t.Fatalf("internal error leaked: %s", rec.Body.String())
+	}
+
+	deliveries, workItems, runs, events := githubIssueIntakeCounts(t, fixture.installationID)
+	if deliveries != 0 || workItems != 0 || runs != 0 || events != 0 {
+		t.Fatalf(
+			"delivery_count=%d work_item_count=%d run_count=%d event_count=%d",
+			deliveries,
+			workItems,
+			runs,
+			events,
+		)
+	}
+}
+
+func TestGitHubIssueWebhookLeavesUnrelatedEventsAcknowledged(t *testing.T) {
+	t.Setenv("GITHUB_WEBHOOK_SECRET", "issue-intake-secret")
+	body := []byte(`{}`)
+	req := httptest.NewRequest(http.MethodPost, "/api/webhooks/github", bytes.NewReader(body))
+	req.Header.Set("X-GitHub-Event", "repository")
+	req.Header.Set("X-Hub-Signature-256", signGitHubPayload("issue-intake-secret", body))
+	rec := httptest.NewRecorder()
+	testHandler.HandleGitHubWebhook(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status = %d body = %s", rec.Code, rec.Body.String())
+	}
+}
+
+func signGitHubPayload(secret string, body []byte) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write(body)
+	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+func postGitHubIssueWebhook(
+	t *testing.T,
+	body []byte,
+	deliveryID string,
+	signature string,
+) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/api/webhooks/github", bytes.NewReader(body))
+	req.Header.Set("X-GitHub-Event", "issues")
+	if deliveryID != "" {
+		req.Header.Set("X-GitHub-Delivery", deliveryID)
+	}
+	req.Header.Set("X-Hub-Signature-256", signature)
+	rec := httptest.NewRecorder()
+	testHandler.HandleGitHubWebhook(rec, req)
+	return rec
 }
 
 type githubIssueIntakeFixture struct {
