@@ -2,7 +2,9 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -111,6 +113,188 @@ func TestGitHubIssueIntakeSchemaAllowsOnlyOneActiveRun(t *testing.T) {
 	}
 }
 
+func TestRequestedGitHubAgent(t *testing.T) {
+	tests := []struct {
+		name    string
+		labels  []ghIssueLabel
+		want    string
+		wantErr bool
+	}{
+		{name: "default", labels: []ghIssueLabel{{Name: githubReadyLabel}}},
+		{
+			name: "named",
+			labels: []ghIssueLabel{
+				{Name: githubReadyLabel},
+				{Name: githubAgentLabelPrefix + "builder"},
+			},
+			want: "builder",
+		},
+		{
+			name: "same label deduplicated",
+			labels: []ghIssueLabel{
+				{Name: githubAgentLabelPrefix + "builder"},
+				{Name: githubAgentLabelPrefix + "builder"},
+			},
+			want: "builder",
+		},
+		{
+			name: "ambiguous",
+			labels: []ghIssueLabel{
+				{Name: githubAgentLabelPrefix + "builder"},
+				{Name: githubAgentLabelPrefix + "reviewer"},
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := requestedGitHubAgent(tt.labels)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("requestedGitHubAgent() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Fatalf("requestedGitHubAgent() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestHandleGitHubIssueEventQueuesOneRun(t *testing.T) {
+	fixture := newGitHubIssueAdmissionFixture(t)
+	body := fixture.payload(
+		t,
+		"labeled",
+		githubReadyLabel,
+		"Ready for Multica",
+		githubAgentLabelPrefix+"builder",
+	)
+
+	if err := testHandler.handleGitHubIssueEvent(
+		context.Background(), "delivery-ready-1", body,
+	); err != nil {
+		t.Fatalf("handleGitHubIssueEvent: %v", err)
+	}
+
+	var source, status, principalUserID string
+	var repository, deliveryID, senderLogin, requestedAgent, snapshotTitle string
+	var runCount, eventCount int
+	err := testPool.QueryRow(context.Background(), `
+		SELECT r.source, r.status, r.principal_user_id::text,
+		       r.work_packet->'github'->>'repository',
+		       r.work_packet->'github'->>'delivery_id',
+		       r.work_packet->'authorization'->>'sender_login',
+		       r.work_packet->'delegation'->>'requested_agent',
+		       r.work_packet->'issue_snapshot'->>'title',
+		       COUNT(*) OVER (),
+		       (SELECT COUNT(*) FROM agent_run_event e WHERE e.run_id = r.id)
+		FROM agent_run r
+		JOIN github_work_item wi ON wi.id = r.github_work_item_id
+		WHERE wi.installation_id = $1 AND wi.issue_number = 42
+	`, fixture.installationID).Scan(
+		&source,
+		&status,
+		&principalUserID,
+		&repository,
+		&deliveryID,
+		&senderLogin,
+		&requestedAgent,
+		&snapshotTitle,
+		&runCount,
+		&eventCount,
+	)
+	if err != nil {
+		t.Fatalf("load queued run: %v", err)
+	}
+	if source != "github_issue" || status != "queued" {
+		t.Fatalf("run = source %q status %q", source, status)
+	}
+	if principalUserID != testUserID {
+		t.Fatalf("principal_user_id = %q, want %q", principalUserID, testUserID)
+	}
+	if repository != "acme/widget" ||
+		deliveryID != "delivery-ready-1" ||
+		senderLogin != "operator" ||
+		requestedAgent != "builder" ||
+		snapshotTitle != "Ready for Multica" {
+		t.Fatalf(
+			"snapshot repository=%q delivery=%q sender=%q agent=%q title=%q",
+			repository,
+			deliveryID,
+			senderLogin,
+			requestedAgent,
+			snapshotTitle,
+		)
+	}
+	if runCount != 1 || eventCount != 1 {
+		t.Fatalf("run_count = %d event_count = %d", runCount, eventCount)
+	}
+}
+
+func TestHandleGitHubIssueEventReusesActiveRunAcrossDeliveries(t *testing.T) {
+	fixture := newGitHubIssueAdmissionFixture(t)
+
+	first := fixture.payload(t, "labeled", githubReadyLabel, "First title")
+	if err := testHandler.handleGitHubIssueEvent(
+		context.Background(), "delivery-active-1", first,
+	); err != nil {
+		t.Fatalf("first delivery: %v", err)
+	}
+
+	second := fixture.payload(t, "edited", "", "Updated title")
+	if err := testHandler.handleGitHubIssueEvent(
+		context.Background(), "delivery-active-2", second,
+	); err != nil {
+		t.Fatalf("second delivery: %v", err)
+	}
+
+	var title string
+	var runCount int
+	err := testPool.QueryRow(context.Background(), `
+		SELECT wi.title,
+		       (SELECT COUNT(*) FROM agent_run r WHERE r.github_work_item_id = wi.id)
+		FROM github_work_item wi
+		WHERE wi.installation_id = $1 AND wi.issue_number = 42
+	`, fixture.installationID).Scan(&title, &runCount)
+	if err != nil {
+		t.Fatalf("load projection: %v", err)
+	}
+	if title != "Updated title" || runCount != 1 {
+		t.Fatalf("title = %q run_count = %d", title, runCount)
+	}
+}
+
+func TestHandleGitHubIssueEventRequiresPrincipal(t *testing.T) {
+	fixture := newGitHubIssueAdmissionFixture(t)
+	if _, err := testPool.Exec(
+		context.Background(),
+		`UPDATE github_installation SET connected_by_id = NULL WHERE installation_id = $1`,
+		fixture.installationID,
+	); err != nil {
+		t.Fatalf("clear principal: %v", err)
+	}
+	body := fixture.payload(t, "labeled", githubReadyLabel, "No principal")
+
+	err := testHandler.handleGitHubIssueEvent(
+		context.Background(),
+		"delivery-no-principal",
+		body,
+	)
+	if err == nil || !strings.Contains(err.Error(), "no authorizing principal") {
+		t.Fatalf("error = %v", err)
+	}
+
+	var count int
+	if queryErr := testPool.QueryRow(context.Background(), `
+		SELECT COUNT(*) FROM github_work_item WHERE installation_id = $1
+	`, fixture.installationID).Scan(&count); queryErr != nil {
+		t.Fatalf("count work items: %v", queryErr)
+	}
+	if count != 0 {
+		t.Fatalf("work item count = %d, want 0", count)
+	}
+}
+
 type githubIssueIntakeFixture struct {
 	installationID int64
 	prefix         string
@@ -126,6 +310,98 @@ func newGitHubIssueIntakeFixture(t *testing.T) githubIssueIntakeFixture {
 
 func (f githubIssueIntakeFixture) label(suffix string) string {
 	return f.prefix + "-" + suffix
+}
+
+func newGitHubIssueAdmissionFixture(t *testing.T) githubIssueIntakeFixture {
+	t.Helper()
+	ctx := context.Background()
+	fixture := newGitHubIssueIntakeFixture(t)
+	createGitHubIssueIntakeInstallation(t, ctx, testWorkspaceID, fixture.installationID, fixture.label("installation"))
+	t.Cleanup(func() {
+		cleanupGitHubIssueIntakeInstallation(t, fixture.installationID)
+	})
+	return fixture
+}
+
+func (f githubIssueIntakeFixture) payload(
+	t *testing.T,
+	action string,
+	appliedLabel string,
+	title string,
+	extraLabels ...string,
+) []byte {
+	t.Helper()
+	return f.payloadAt(
+		t,
+		action,
+		appliedLabel,
+		title,
+		"2026-07-13T05:30:00Z",
+		extraLabels...,
+	)
+}
+
+func (f githubIssueIntakeFixture) payloadAt(
+	t *testing.T,
+	action string,
+	appliedLabel string,
+	title string,
+	updatedAt string,
+	extraLabels ...string,
+) []byte {
+	t.Helper()
+	labels := make([]map[string]any, 0, len(extraLabels)+1)
+	seen := make(map[string]struct{})
+	if appliedLabel != "" {
+		labels = append(labels, map[string]any{"name": appliedLabel})
+		seen[appliedLabel] = struct{}{}
+	}
+	for _, label := range extraLabels {
+		if _, ok := seen[label]; ok {
+			continue
+		}
+		labels = append(labels, map[string]any{"name": label})
+		seen[label] = struct{}{}
+	}
+
+	payload := map[string]any{
+		"action": action,
+		"label":  map[string]any{"name": appliedLabel},
+		"issue": map[string]any{
+			"id":         4200,
+			"node_id":    "I_issue_intake_42",
+			"number":     42,
+			"title":      title,
+			"body":       "Acceptance criteria are in this issue.",
+			"state":      "open",
+			"html_url":   "https://github.com/acme/widget/issues/42",
+			"updated_at": updatedAt,
+			"user": map[string]any{
+				"id":    7001,
+				"login": "operator",
+				"type":  "User",
+			},
+			"labels":    labels,
+			"assignees": []any{},
+		},
+		"repository": map[string]any{
+			"id":             202,
+			"name":           "widget",
+			"default_branch": "main",
+			"owner":          map[string]any{"login": "acme"},
+		},
+		"installation": map[string]any{"id": f.installationID},
+		"sender": map[string]any{
+			"id":    7001,
+			"login": "operator",
+			"type":  "User",
+		},
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal github issue payload: %v", err)
+	}
+	return body
 }
 
 func createGitHubIssueIntakeWorkspace(t *testing.T, ctx context.Context, label string) string {
